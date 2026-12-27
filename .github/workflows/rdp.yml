@@ -1,10 +1,10 @@
-name: Free RDP Session
+name: Windows RDP via Ngrok
 
 on:
   workflow_dispatch:
     inputs:
       ngrok_token:
-        description: 'Optional ngrok token override'
+        description: 'Optional Ngrok Authtoken (if secret NGROK_AUTH_TOKEN is not set)'
         required: false
         default: ''
         type: string
@@ -13,55 +13,104 @@ permissions:
   contents: read
 
 jobs:
-  rdp:
+  rdp-setup:
     runs-on: windows-latest
     timeout-minutes: 360
 
     steps:
-      - name: Enable RDP
+      - name: Enable RDP, NLA and Firewall
         shell: pwsh
         run: |
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -ErrorAction Stop
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -ErrorAction Stop
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0 -ErrorAction Stop
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 0 -ErrorAction Stop
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction Stop
+          New-NetFirewallRule -DisplayName "Allow RDP via Ngrok" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -ErrorAction SilentlyContinue
+          Write-Host "RDP enabled."
 
-      - name: Set User Password
+      - name: Create or Update Admin User
         shell: pwsh
         run: |
-          $p = ConvertTo-SecureString "Freed123.0@" -AsPlainText -Force
-          Set-LocalUser -Name "runneradmin" -Password $p -ErrorAction Stop
+          $user = "kamel007"
+          $pass = "Kamel@123"
+          if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $user -Password (ConvertTo-SecureString $pass -AsPlainText -Force) -ErrorAction Stop
+          } else {
+            net user $user $pass /add
+          }
+          net localgroup administrators $user /add
+          net localgroup "Remote Desktop Users" $user /add
+          Write-Host "User ready: $user"
 
       - name: Install Ngrok
         shell: pwsh
         run: |
           choco install ngrok -y --no-progress
           $ngrok = "C:\ProgramData\chocolatey\bin\ngrok.exe"
-          if (-not (Test-Path $ngrok)) { throw "ngrok not installed" }
+          if (-not (Test-Path $ngrok)) {
+            Invoke-WebRequest "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip" -OutFile ngrok.zip
+            Expand-Archive ngrok.zip -DestinationPath "C:\ngrok" -Force
+            $ngrok = "C:\ngrok\ngrok.exe"
+          }
           & $ngrok version
 
-      - name: Start Ngrok Tunnel
+      - name: Authenticate Ngrok
         shell: pwsh
         env:
-          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN || inputs.ngrok_token }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTH_TOKEN || secrets.NGROK_AUTHTOKEN || inputs.ngrok_token }}
         run: |
-          if (-not $env:NGROK_AUTHTOKEN) { throw "NGROK_AUTHTOKEN is empty" }
+          if (-not $env:NGROK_AUTHTOKEN) { throw "NGROK_AUTHTOKEN is empty. Add secret NGROK_AUTH_TOKEN or pass input." }
           $ngrok = "C:\ProgramData\chocolatey\bin\ngrok.exe"
+          if (-not (Test-Path $ngrok)) { $ngrok = "C:\ngrok\ngrok.exe" }
           & $ngrok config add-authtoken $env:NGROK_AUTHTOKEN
-          Start-Process -FilePath $ngrok -ArgumentList "tcp 3389" -NoNewWindow
-          $url = $null
-          for ($i=0; $i -lt 20; $i++) {
+          Write-Host "Ngrok authenticated."
+
+      - name: Start Ngrok Tunnel and Print Details
+        shell: pwsh
+        run: |
+          $ngrok = "C:\ProgramData\chocolatey\bin\ngrok.exe"
+          if (-not (Test-Path $ngrok)) { $ngrok = "C:\ngrok\ngrok.exe" }
+          Start-Process -FilePath $ngrok -ArgumentList "tcp 3389 --log=stdout" -NoNewWindow -RedirectStandardOutput ngrok.log
+
+          $tunnelUrl = $null
+          $timeout = 90
+          while ($timeout -gt 0 -and -not $tunnelUrl) {
+            Start-Sleep -Seconds 3
+            $timeout -= 3
             try {
-              $resp = Invoke-RestMethod -Uri "http://localhost:4040/api/tunnels" -ErrorAction Stop
-              if ($resp.tunnels.Count -gt 0) { $url = $resp.tunnels[0].public_url; break }
-            } catch { Start-Sleep -Seconds 2 }
+              $response = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -ErrorAction Stop
+              if ($response.tunnels.Count -gt 0) {
+                $tunnelUrl = $response.tunnels[0].public_url -replace "tcp://", ""
+              }
+            } catch {
+              $logContent = Get-Content ngrok.log -ErrorAction SilentlyContinue
+              $match = $logContent | Select-String -Pattern "tcp://([a-zA-Z0-9\.\-]+:\d+)" | Select-Object -First 1
+              if ($match) { $tunnelUrl = $match.Matches.Groups[1].Value }
+            }
           }
-          if (-not $url) { throw "Failed to obtain ngrok URL" }
-          Write-Host "=============================================================="
-          Write-Host "RDP ADDRESS: $url"
-          Write-Host "USERNAME:    runneradmin"
-          Write-Host "PASSWORD:    Freed123.0@"
-          Write-Host "=============================================================="
+
+          if (-not $tunnelUrl) {
+            Write-Output "::error::Ngrok tunnel could not be established"
+            Get-Content ngrok.log -ErrorAction SilentlyContinue
+            exit 1
+          }
+
+          Write-Output "============================================"
+          Write-Output "||     RDP CONNECTION DETAILS             ||"
+          Write-Output "============================================"
+          Write-Output "Address:  $tunnelUrl"
+          Write-Output "Username: kamel007"
+          Write-Output "Password: Kamel@123"
+          Write-Output "--------------------------------------------"
+          Write-Output "mstsc -> $tunnelUrl"
+          Write-Output "============================================"
 
       - name: Keep Alive
         shell: pwsh
-        run: Start-Sleep -Seconds 21600
+        run: |
+          while ($true) { Start-Sleep -Seconds 300 }
+
+      - name: Cleanup Ngrok
+        if: always()
+        shell: pwsh
+        run: |
+          Stop-Process -Name "ngrok" -Force -ErrorAction SilentlyContinue

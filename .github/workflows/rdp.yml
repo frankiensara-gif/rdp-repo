@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       ngrok_token:
-        description: 'Ngrok Authtoken'
-        required: true
+        description: 'Optional ngrok token override'
+        required: false
+        default: ''
         type: string
+
+permissions:
+  contents: read
 
 jobs:
   rdp:
@@ -15,34 +19,49 @@ jobs:
 
     steps:
       - name: Enable RDP
+        shell: pwsh
         run: |
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -ErrorAction Stop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -ErrorAction Stop
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction Stop
 
       - name: Set User Password
+        shell: pwsh
         run: |
-          $password = ConvertTo-SecureString "Freed123.0@" -AsPlainText -Force
-          Set-LocalUser -Name "runneradmin" -Password $password
+          $p = ConvertTo-SecureString "Freed123.0@" -AsPlainText -Force
+          Set-LocalUser -Name "runneradmin" -Password $p -ErrorAction Stop
 
-      - name: Download Ngrok
+      - name: Install Ngrok
+        shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip" -OutFile "ngrok.zip"
-          Expand-Archive -Path "ngrok.zip" -DestinationPath "C:\ngrok"
+          choco install ngrok -y --no-progress
+          $ngrok = "C:\ProgramData\chocolatey\bin\ngrok.exe"
+          if (-not (Test-Path $ngrok)) { throw "ngrok not installed" }
+          & $ngrok version
 
       - name: Start Ngrok Tunnel
+        shell: pwsh
         env:
-          NGROK_AUTHTOKEN: ${{ github.event.inputs.ngrok_token }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN || inputs.ngrok_token }}
         run: |
-          C:\ngrok\ngrok.exe config add-authtoken $env:NGROK_AUTHTOKEN
-          Start-Process -FilePath "C:\ngrok\ngrok.exe" -ArgumentList "tcp 3389" -NoNewWindow
-          Start-Sleep -Seconds 10
-          $response = Invoke-RestMethod -Uri "http://localhost:4040/api/tunnels"
-          $publicUrl = $response.tunnels[0].public_url
+          if (-not $env:NGROK_AUTHTOKEN) { throw "NGROK_AUTHTOKEN is empty" }
+          $ngrok = "C:\ProgramData\chocolatey\bin\ngrok.exe"
+          & $ngrok config add-authtoken $env:NGROK_AUTHTOKEN
+          Start-Process -FilePath $ngrok -ArgumentList "tcp 3389" -NoNewWindow
+          $url = $null
+          for ($i=0; $i -lt 20; $i++) {
+            try {
+              $resp = Invoke-RestMethod -Uri "http://localhost:4040/api/tunnels" -ErrorAction Stop
+              if ($resp.tunnels.Count -gt 0) { $url = $resp.tunnels[0].public_url; break }
+            } catch { Start-Sleep -Seconds 2 }
+          }
+          if (-not $url) { throw "Failed to obtain ngrok URL" }
           Write-Host "=============================================================="
-          Write-Host "RDP ADDRESS: $publicUrl"
+          Write-Host "RDP ADDRESS: $url"
           Write-Host "USERNAME:    runneradmin"
           Write-Host "PASSWORD:    Freed123.0@"
           Write-Host "=============================================================="
 
       - name: Keep Alive
+        shell: pwsh
         run: Start-Sleep -Seconds 21600
